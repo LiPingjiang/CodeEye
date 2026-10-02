@@ -151,6 +151,49 @@ export async function fetchSourceSnippet(
   return await safeJson<SourceSnippetResult>(res);
 }
 
+// ─── Chat API ─────────────────────────────────────────────────────────────────
+
+export interface ChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  updates?: { type: string; data: any };
+}
+
+export async function sendChatMessage(
+  message: string,
+  context: { type: 'capability-map' | 'entity-trace' | 'entity-flow'; capabilityMap?: any; entityFlow?: any; selectedNodeId?: string },
+  history?: ChatMessage[],
+  signal?: AbortSignal,
+): Promise<{ reply: string; updates?: { type: string; data: any } }> {
+  const res = await fetch(`${BASE}/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message, context, history }),
+    signal,
+  });
+  if (!res.ok) {
+    const err = await safeJson<{ error: string }>(res);
+    throw new Error(err.error || `HTTP ${res.status}`);
+  }
+  return await safeJson<{ reply: string; updates?: { type: string; data: any } }>(res);
+}
+
+// ─── 项目历史 API ─────────────────────────────────────────────────────────────
+
+export interface ProjectRecord {
+  path: string;
+  name: string;
+  lastAnalyzed: string;
+  cacheKey: string;
+}
+
+export async function fetchProjectHistory(): Promise<ProjectRecord[]> {
+  const res = await fetch(`${BASE}/projects`);
+  if (!res.ok) return [];
+  const data = await safeJson<{ projects: ProjectRecord[] }>(res);
+  return data.projects;
+}
+
 // ─── 缓存管理 API ────────────────────────────────────────────────────────────
 
 export interface CacheItem {

@@ -1,9 +1,12 @@
-import { useState, useEffect, useCallback } from 'react';
-import { analyzeProject, drillCapability } from './api/client.js';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { analyzeProject, drillCapability, traceEntity, fetchProjectHistory } from './api/client.js';
+import type { ProjectRecord } from './api/client.js';
 import { CapabilityGraph } from './graph/CapabilityGraph.js';
 import { NodeDetail } from './components/NodeDetail.js';
 import { EntityFlowView } from './views/EntityFlowView.js';
-import type { CapabilityMap, CapabilityNode, CapabilityEdge, CapabilityCommunityMapping } from './types.js';
+import { CodeEye } from './components/CodeEye.js';
+import type { CodeEyeCommand } from './components/CodeEye.js';
+import type { CapabilityMap, CapabilityNode, CapabilityEdge, CapabilityCommunityMapping, EntityFlowGraph } from './types.js';
 
 type Status = 'idle' | 'loading' | 'success' | 'error';
 type ViewMode = 'capability-map' | 'entity-trace';
@@ -104,11 +107,42 @@ export default function App() {
   const [breadcrumbs, setBreadcrumbs] = useState<BreadcrumbItem[]>([]);
   const [currentMap, setCurrentMap] = useState<CapabilityMap | null>(null);
 
+  // 实体追踪数据（供 CodeEye 使用）
+  const [entityFlowData, setEntityFlowData] = useState<EntityFlowGraph | null>(null);
+
+  // 边详情
+  const [selectedEdge, setSelectedEdge] = useState<{
+    edge: CapabilityEdge;
+    sourceNode?: CapabilityNode;
+    targetNode?: CapabilityNode;
+  } | null>(null);
+
+  // 项目历史
+  const [projectHistory, setProjectHistory] = useState<ProjectRecord[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
+  const historyRef = useRef<HTMLDivElement>(null);
+
   // 从 URL query 参数里自动读取 path（方便 CLI 直接打开）
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const p = params.get('path');
     if (p) setProjectPath(p);
+  }, []);
+
+  // 加载项目历史
+  useEffect(() => {
+    fetchProjectHistory().then(setProjectHistory).catch(() => {});
+  }, [status]); // status 变化时刷新（分析完成后会有新记录）
+
+  // 点击外部关闭历史下拉
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (historyRef.current && !historyRef.current.contains(e.target as Node)) {
+        setShowHistory(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
   const handleAnalyze = useCallback(async () => {
@@ -177,6 +211,87 @@ export default function App() {
     });
   }, []);
 
+  // ─── CodeEye 指令处理 ─────────────────────────────────────────────────────
+  const handleCodeEyeCommand = useCallback((cmd: CodeEyeCommand) => {
+    switch (cmd.type) {
+      case 'switch-view':
+        setViewMode(cmd.viewMode);
+        break;
+
+      case 'select-node': {
+        const map = currentMap || capMap;
+        if (map) {
+          const node = map.nodes.find(n => n.id === cmd.nodeId);
+          if (node) setSelectedNode(node);
+        }
+        break;
+      }
+
+      case 'deselect':
+        setSelectedNode(null);
+        setSelectedEdge(null);
+        break;
+
+      case 'drill-down': {
+        const map = currentMap || capMap;
+        if (map) {
+          const node = map.nodes.find(n => n.id === cmd.nodeId);
+          if (node) handleDrillDown(node);
+        }
+        break;
+      }
+
+      case 'navigate-breadcrumb':
+        handleBreadcrumbClick(cmd.index);
+        break;
+
+      case 'regenerate':
+        // 重新分析当前项目（使用缓存）
+        if (projectPath) handleAnalyze();
+        break;
+
+      case 'regenerate-force':
+        // 强制重新分析（跳过缓存）
+        if (projectPath) {
+          setStatus('loading');
+          setCapMap(null);
+          setCommunities(null);
+          setCurrentMap(null);
+          setSelectedNode(null);
+          setErrorMsg('');
+          setBreadcrumbs([]);
+          analyzeProject(projectPath.trim(), true)
+            .then(result => {
+              setCapMap(result.capabilityMap);
+              setCommunities(result.capabilityCommunities || null);
+              setCurrentMap(result.capabilityMap);
+              setBreadcrumbs([{ label: result.capabilityMap.systemName || '系统概览', capMap: result.capabilityMap }]);
+              setStatus('success');
+            })
+            .catch(e => {
+              setErrorMsg(e instanceof Error ? e.message : String(e));
+              setStatus('error');
+            });
+        }
+        break;
+
+      case 'trace-entity':
+        setViewMode('entity-trace');
+        traceEntity(cmd.entity, { projectPath, keywords: cmd.keywords })
+          .then(flowData => {
+            setEntityFlowData(flowData);
+          })
+          .catch(e => {
+            console.error('Entity trace failed:', e);
+          });
+        break;
+
+      case 'apply-map-update':
+        setCurrentMap(cmd.data);
+        break;
+    }
+  }, [currentMap, capMap, projectPath, handleDrillDown, handleBreadcrumbClick, handleAnalyze]);
+
   // 按 Enter 触发
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') handleAnalyze();
@@ -205,7 +320,7 @@ export default function App() {
         flexShrink: 0,
       }}>
         <div style={{ fontSize: 18, fontWeight: 700, color: '#4a9eff', letterSpacing: '-0.3px' }}>
-          ⬡ CodeVisualizer
+          ⬡ CodeEye
         </div>
         <div style={{ color: '#30363d', fontSize: 20 }}>|</div>
 
@@ -247,23 +362,103 @@ export default function App() {
 
         <div style={{ flex: 1 }} />
 
-        {/* 路径输入 */}
-        <input
-          value={projectPath}
-          onChange={e => setProjectPath(e.target.value)}
-          onKeyDown={handleKeyDown}
-          placeholder="/path/to/your/java/project"
-          style={{
-            width: 360,
-            padding: '7px 12px',
-            background: '#0d1117',
-            border: '1px solid #30363d',
-            borderRadius: 8,
-            color: '#e6edf3',
-            fontSize: 13,
-            outline: 'none',
-          }}
-        />
+        {/* 路径输入 + 历史项目下拉 */}
+        <div ref={historyRef} style={{ position: 'relative' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 0 }}>
+            <input
+              value={projectPath}
+              onChange={e => setProjectPath(e.target.value)}
+              onKeyDown={handleKeyDown}
+              onFocus={() => projectHistory.length > 0 && setShowHistory(true)}
+              placeholder="/path/to/your/java/project"
+              style={{
+                width: 360,
+                padding: '7px 12px',
+                background: '#0d1117',
+                border: '1px solid #30363d',
+                borderRadius: '8px 0 0 8px',
+                color: '#e6edf3',
+                fontSize: 13,
+                outline: 'none',
+              }}
+            />
+            <button
+              onClick={() => setShowHistory(prev => !prev)}
+              style={{
+                padding: '7px 8px',
+                background: '#0d1117',
+                border: '1px solid #30363d',
+                borderLeft: 'none',
+                borderRadius: '0 8px 8px 0',
+                color: '#8b949e',
+                cursor: 'pointer',
+                fontSize: 12,
+                display: 'flex',
+                alignItems: 'center',
+              }}
+              title="历史项目"
+            >
+              ▾
+            </button>
+          </div>
+
+          {/* 历史项目下拉列表 */}
+          {showHistory && projectHistory.length > 0 && (
+            <div style={{
+              position: 'absolute',
+              top: '100%',
+              left: 0,
+              right: 0,
+              marginTop: 4,
+              background: '#161b22',
+              border: '1px solid #30363d',
+              borderRadius: 8,
+              boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+              zIndex: 100,
+              maxHeight: 240,
+              overflowY: 'auto',
+            }}>
+              <div style={{ padding: '6px 12px', fontSize: 11, color: '#484f58', borderBottom: '1px solid #30363d' }}>
+                最近分析过的项目
+              </div>
+              {projectHistory.map((proj) => (
+                <button
+                  key={proj.path}
+                  onClick={() => {
+                    setProjectPath(proj.path);
+                    setShowHistory(false);
+                  }}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                    width: '100%',
+                    padding: '8px 12px',
+                    background: proj.path === projectPath ? '#1a6ed422' : 'transparent',
+                    border: 'none',
+                    borderBottom: '1px solid #21262d',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                    transition: 'background 0.1s',
+                  }}
+                  onMouseEnter={e => (e.currentTarget.style.background = '#1a6ed422')}
+                  onMouseLeave={e => (e.currentTarget.style.background = proj.path === projectPath ? '#1a6ed422' : 'transparent')}
+                >
+                  <span style={{ fontSize: 13, color: '#e6edf3', fontWeight: 500 }}>
+                    {proj.name}
+                  </span>
+                  <span style={{ fontSize: 11, color: '#484f58', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {proj.path}
+                  </span>
+                  <span style={{ fontSize: 10, color: '#30363d' }}>
+                    {new Date(proj.lastAnalyzed).toLocaleString('zh-CN')}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
         <button
           onClick={handleAnalyze}
           disabled={status === 'loading' || !projectPath.trim()}
@@ -301,6 +496,7 @@ export default function App() {
                 if (targetNode) setSelectedNode(targetNode);
               }
             }}
+            onFlowDataChange={(data) => setEntityFlowData(data)}
           />
         )}
 
@@ -478,8 +674,12 @@ export default function App() {
             <CapabilityGraph
               capabilityMap={displayMap}
               communities={communities}
-              onNodeClick={(node) => setSelectedNode(node)}
+              onNodeClick={(node) => { setSelectedNode(node); setSelectedEdge(null); }}
               onNodeDblClick={handleDrillDown}
+              onEdgeClick={(edge, sourceNode, targetNode) => {
+                setSelectedEdge({ edge, sourceNode, targetNode });
+                setSelectedNode(null);
+              }}
             />
 
             {/* 节点详情面板 */}
@@ -489,11 +689,38 @@ export default function App() {
               onDrillDown={handleDrillDown}
             />
 
+            {/* 边详情面板 */}
+            {selectedEdge && (
+              <EdgeDetail
+                edge={selectedEdge.edge}
+                sourceNode={selectedEdge.sourceNode}
+                targetNode={selectedEdge.targetNode}
+                onClose={() => setSelectedEdge(null)}
+                onClickNode={(node) => { setSelectedNode(node); setSelectedEdge(null); }}
+              />
+            )}
+
             {/* 图例 */}
             <Legend />
           </>
         )}
       </main>
+
+      {/* ── CodeEye 吉祥物 + 对话 ── */}
+      <CodeEye
+        pageContext={{
+          viewMode,
+          projectPath,
+          currentMap: currentMap || capMap,
+          fullMap: capMap,
+          breadcrumbs: breadcrumbs.map(b => ({ label: b.label })),
+          selectedNode,
+          selectedEdge,
+          entityFlow: entityFlowData,
+          status,
+        }}
+        onCommand={handleCodeEyeCommand}
+      />
 
       <style>{`
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
@@ -521,6 +748,118 @@ function Pill({ color, children }: { color: string; children: React.ReactNode })
     }}>
       {children}
     </span>
+  );
+}
+
+// ── 边详情面板 ──────────────────────────────────────────────────────────────
+
+const EDGE_RELATION_INFO: Record<string, { label: string; color: string; desc: string }> = {
+  triggers: { label: '触发', color: '#4a9eff', desc: '源模块的输出事件会触发目标模块执行' },
+  depends: { label: '依赖', color: '#f97316', desc: '源模块在运行时需要依赖目标模块的能力' },
+  sequence: { label: '顺序', color: '#4a9eff', desc: '源模块执行完成后，按序启动目标模块' },
+  parallel: { label: '并行', color: '#a855f7', desc: '两个模块可以并发执行，互不阻塞' },
+  uses: { label: '调用', color: '#22c55e', desc: '源模块直接调用目标模块的 API 或方法' },
+};
+
+function EdgeDetail({ edge, sourceNode, targetNode, onClose, onClickNode }: {
+  edge: CapabilityEdge;
+  sourceNode?: CapabilityNode;
+  targetNode?: CapabilityNode;
+  onClose: () => void;
+  onClickNode: (node: CapabilityNode) => void;
+}) {
+  const relInfo = EDGE_RELATION_INFO[edge.relation] || { label: edge.relation, color: '#8b949e', desc: '' };
+
+  return (
+    <div style={{
+      position: 'absolute',
+      top: 12,
+      right: 12,
+      width: 320,
+      background: '#161b22',
+      border: '1px solid #30363d',
+      borderRadius: 12,
+      padding: '16px',
+      zIndex: 20,
+      boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
+      animation: 'fadeSlideIn 0.2s ease-out',
+    }}>
+      {/* Header */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ width: 20, height: 3, background: relInfo.color, borderRadius: 2 }} />
+          <span style={{ fontSize: 14, fontWeight: 700, color: relInfo.color }}>{relInfo.label}关系</span>
+        </div>
+        <button
+          onClick={onClose}
+          style={{
+            background: 'none', border: 'none', color: '#8b949e',
+            cursor: 'pointer', fontSize: 14, padding: '2px 6px', borderRadius: 4,
+          }}
+        >✕</button>
+      </div>
+
+      {/* 关系描述 */}
+      <div style={{ fontSize: 12, color: '#8b949e', marginBottom: 12, lineHeight: 1.5 }}>
+        {relInfo.desc}
+      </div>
+
+      {/* 标签 */}
+      <div style={{
+        fontSize: 13, color: '#e6edf3', fontWeight: 500, marginBottom: 14,
+        padding: '8px 12px', background: '#0d1117', borderRadius: 8,
+        border: '1px solid #30363d',
+      }}>
+        {edge.label}
+      </div>
+
+      {/* 源 → 目标 */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ fontSize: 11, color: '#484f58', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+          连接路径
+        </div>
+        {sourceNode && (
+          <button
+            onClick={() => onClickNode(sourceNode)}
+            style={{
+              display: 'flex', alignItems: 'center', gap: 8,
+              padding: '8px 12px', background: '#0d1117', border: '1px solid #30363d',
+              borderRadius: 8, cursor: 'pointer', textAlign: 'left', width: '100%',
+              transition: 'border-color 0.15s',
+            }}
+            onMouseEnter={e => (e.currentTarget.style.borderColor = '#4a9eff')}
+            onMouseLeave={e => (e.currentTarget.style.borderColor = '#30363d')}
+          >
+            <span style={{ fontSize: 11, color: '#4a9eff', fontWeight: 600, flexShrink: 0 }}>源</span>
+            <span style={{ fontSize: 12, color: '#e6edf3', fontWeight: 500 }}>{sourceNode.name}</span>
+          </button>
+        )}
+        <div style={{ textAlign: 'center', color: '#484f58', fontSize: 16 }}>↓</div>
+        {targetNode && (
+          <button
+            onClick={() => onClickNode(targetNode)}
+            style={{
+              display: 'flex', alignItems: 'center', gap: 8,
+              padding: '8px 12px', background: '#0d1117', border: '1px solid #30363d',
+              borderRadius: 8, cursor: 'pointer', textAlign: 'left', width: '100%',
+              transition: 'border-color 0.15s',
+            }}
+            onMouseEnter={e => (e.currentTarget.style.borderColor = '#22c55e')}
+            onMouseLeave={e => (e.currentTarget.style.borderColor = '#30363d')}
+          >
+            <span style={{ fontSize: 11, color: '#22c55e', fontWeight: 600, flexShrink: 0 }}>目标</span>
+            <span style={{ fontSize: 12, color: '#e6edf3', fontWeight: 500 }}>{targetNode.name}</span>
+          </button>
+        )}
+      </div>
+
+      <style>{`
+        @keyframes fadeSlideIn {
+          from { opacity: 0; transform: translateX(12px); }
+          to { opacity: 1; transform: translateX(0); }
+        }
+      `}</style>
+    </div>
   );
 }
 

@@ -57,9 +57,10 @@ export interface ChangeReport {
 const parser = new Parser();
 parser.setLanguage(Java as Parameters<typeof parser.setLanguage>[0]);
 
-// ─── Cache Directory ──────────────────────────────────────────────────────────
+// ─── Cache Directory（持久化到用户目录）─────────────────────────────────────────
 
-const CACHE_DIR = resolve(import.meta.dirname || '.', '../../.cache');
+import { homedir } from 'node:os';
+const CACHE_DIR = resolve(homedir(), '.codeeye', 'cache');
 const FINGERPRINT_FILE = 'fingerprints.json';
 
 function ensureCacheDir(): void {

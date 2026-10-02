@@ -1,94 +1,12 @@
 import Anthropic from '@anthropic-ai/sdk';
-import http from 'node:http';
-import https from 'node:https';
 import chalk from 'chalk';
-import type { ProjectSkeleton, CapabilityMap } from '../types.js';
+import type { ProjectSkeleton, CapabilityMap, CodeGraph, CodeEdge } from '../types.js';
 import { skeletonToText } from '../parser/project-scanner.js';
 import { parseCapabilityMapOutput } from './output-resilience.js';
+import { loadLLMConfig, callLLM, rawFetchForSDK, logLLMConfig } from './llm-client.js';
+import type { LLMConfig } from './llm-client.js';
 
-// ─── LLM 配置 ─────────────────────────────────────────────────────────────────
-// 用户可通过 .env 或环境变量配置 LLM 提供商（默认 Anthropic API）
-
-interface LLMConfig {
-  baseURL: string;
-  apiKey: string;
-  model: string;
-}
-
-function loadConfig(): LLMConfig {
-  return {
-    baseURL: process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com',
-    apiKey: process.env.ANTHROPIC_API_KEY || '',
-    model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5',
-  };
-}
-
-// ─── 原生 HTTP fetch（绕过 undici 自动 gzip 解压问题）─────────────────────────
-// 某些代理会返回 Content-Encoding: gzip 但实际内容是明文 JSON，
-// 导致 Node.js undici fetch 的 Gunzip 解压器报错。
-// 用 node:http/https 直接发请求，不做自动解压。
-
-interface FetchLikeResponse {
-  ok: boolean;
-  status: number;
-  url: string;
-  headers: {
-    entries(): IterableIterator<[string, string]>;
-    get(name: string): string | null;
-  };
-  text(): Promise<string>;
-  json(): Promise<unknown>;
-  body: null;
-}
-
-function rawFetch(url: string, init: { method?: string; headers?: Record<string, string>; body?: string }): Promise<FetchLikeResponse> {
-  return new Promise((resolve, reject) => {
-    const parsed = new URL(url);
-    const transport = parsed.protocol === 'https:' ? https : http;
-
-    const req = transport.request(parsed, {
-      method: init.method || 'POST',
-      headers: {
-        ...init.headers,
-        'Accept-Encoding': 'identity',  // 告诉 proxy 不压缩
-      },
-    }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (chunk: Buffer) => chunks.push(chunk));
-      res.on('end', () => {
-        const bodyText = Buffer.concat(chunks).toString('utf-8');
-        const statusCode = res.statusCode!;
-
-        // 构造一个兼容 SDK 的 Headers 对象
-        const rawHeaders = res.headers;
-        const headerMap = new Map<string, string>();
-        for (const [key, val] of Object.entries(rawHeaders)) {
-          if (val) headerMap.set(key.toLowerCase(), Array.isArray(val) ? val.join(', ') : val);
-        }
-
-        resolve({
-          ok: statusCode >= 200 && statusCode < 300,
-          status: statusCode,
-          url,
-          headers: {
-            entries: () => headerMap.entries(),
-            get: (name: string) => headerMap.get(name.toLowerCase()) ?? null,
-          },
-          text: async () => bodyText,
-          json: async () => JSON.parse(bodyText),
-          body: null,
-        });
-      });
-      res.on('error', reject);
-    });
-
-    req.on('error', reject);
-    if (init.body) req.write(init.body);
-    req.end();
-  });
-}
-
-// ─── Anthropic 客户端初始化 ────────────────────────────────────────────────────
+// ─── Anthropic 客户端初始化（仅 mode=anthropic 时使用）────────────────────────
 
 function createClient(config: LLMConfig): Anthropic {
   return new Anthropic({
@@ -105,7 +23,7 @@ function createClient(config: LLMConfig): Anthropic {
           headers = { ...init.headers };
         }
       }
-      return rawFetch(String(url), {
+      return rawFetchForSDK(String(url), {
         method: init?.method,
         headers,
         body: init?.body,
@@ -373,11 +291,10 @@ relation 类型说明：
 // ─── 主函数：生成 L0 功能地图 ────────────────────────────────────────────────
 
 export async function generateCapabilityMap(skeleton: ProjectSkeleton): Promise<CapabilityMap> {
-  const config = loadConfig();
-  const client = createClient(config);
+  const config = loadLLMConfig();
 
-  console.log(chalk.cyan(`\n🤖 正在用 Anthropic (${config.model}) 生成功能地图...`));
-  console.log(chalk.gray(`  API: ${config.baseURL}`));
+  console.log(chalk.cyan(`\n🤖 正在生成功能地图...`));
+  logLLMConfig(config);
 
   // 压缩骨架
   const compressed = compressSkeleton(skeleton);
@@ -387,8 +304,8 @@ export async function generateCapabilityMap(skeleton: ProjectSkeleton): Promise<
   console.log(chalk.gray(`  输入骨架: ${compressed.totalClasses} 个类，分为 ${batches.length} 批`));
 
   if (batches.length === 1) {
-    // 单批直接发送（原有逻辑）
-    return generateSingleBatch(client, config, batches[0], skeleton.projectName);
+    // 单批直接发送
+    return generateSingleBatch(config, batches[0], skeleton.projectName);
   }
 
   // 多批模式：逐批生成后合并
@@ -400,7 +317,7 @@ export async function generateCapabilityMap(skeleton: ProjectSkeleton): Promise<
     console.log(chalk.gray(`  [${i + 1}/${batches.length}] 域: ${batch.domainHint} (${batch.classCount} 个类)`));
 
     try {
-      const result = await generateSingleBatch(client, config, batch, skeleton.projectName, {
+      const result = await generateSingleBatch(config, batch, skeleton.projectName, {
         index: i,
         total: batches.length,
         domainHint: batch.domainHint,
@@ -424,9 +341,9 @@ export async function generateCapabilityMap(skeleton: ProjectSkeleton): Promise<
 
 /**
  * Generate capability map from a single batch.
+ * 支持 Anthropic SDK 模式和 OpenAI 兼容模式。
  */
 async function generateSingleBatch(
-  client: Anthropic,
   config: LLMConfig,
   batch: SemanticBatch,
   projectName: string,
@@ -447,16 +364,27 @@ async function generateSingleBatch(
     : buildPrompt(skeletonText, projectName);
 
   try {
-    const response = await client.messages.create({
-      model: config.model,
-      max_tokens: 4096,
-      messages: [{ role: 'user', content: prompt }],
-    });
+    let content: string;
 
-    const content = response.content
-      .filter((block): block is Anthropic.TextBlock => block.type === 'text')
-      .map(block => block.text)
-      .join('');
+    if (config.mode === 'openai') {
+      // OpenAI 兼容模式：直接用 callLLM
+      content = await callLLM(config, {
+        messages: [{ role: 'user', content: prompt }],
+      });
+    } else {
+      // Anthropic SDK 模式
+      const client = createClient(config);
+      const response = await client.messages.create({
+        model: config.model,
+        max_tokens: 4096,
+        messages: [{ role: 'user', content: prompt }],
+      });
+
+      content = response.content
+        .filter((block): block is Anthropic.TextBlock => block.type === 'text')
+        .map(block => block.text)
+        .join('');
+    }
 
     if (!content) throw new Error('LLM 返回空内容');
 
@@ -491,7 +419,7 @@ async function generateSingleBatch(
   } catch (err) {
     console.log(chalk.yellow('    ⚠️  LLM 调用失败，使用 mock 数据'));
     console.log(chalk.gray(`    错误: ${(err as Error).message}`));
-    console.log(chalk.gray('    提示: 请检查 .env 配置或设置 ANTHROPIC_API_KEY 环境变量'));
+    console.log(chalk.gray('    提示: 请检查 .env 中的 LLM_MODE / LLM_BASE_URL / LLM_API_KEY 配置'));
     return generateMockCapabilityMap({
       projectName,
       rootPath: '',
@@ -559,7 +487,12 @@ function mergeBatchResults(results: CapabilityMap[], projectName: string): Capab
 function buildDrillPrompt(
   parentCapability: { name: string; description: string; implHint: string },
   skeletonText: string,
+  referenceEdges?: string,
 ): string {
+  const refSection = referenceEdges
+    ? `\n\n以下是静态分析出的该模块内部确定性依赖关系（import、方法调用、依赖注入、接口实现、继承）：\n\n\`\`\`\n${referenceEdges}\n\`\`\`\n\n请务必参考这些确定性关系来生成节点之间的 edges。如果 A 包中的类依赖注入了 B 包中的类，则对应节点之间应有 depends/uses 关系；如果 A 调用了 B，则有 triggers/uses 关系。`
+    : '';
+
   return `你是一位资深软件架构师。现在需要对一个功能模块进行更细粒度的分解。
 
 该模块名称：${parentCapability.name}
@@ -571,13 +504,14 @@ function buildDrillPrompt(
 \`\`\`
 ${skeletonText}
 \`\`\`
+${refSection}
 
 请将该模块进一步分解为 2-5 个子功能（Sub-Capability），每个子功能代表一个有意义的内部分工。
 
 要求：
-1. 子功能命名用自然语言描述业务/技术职责
+1. 子功能命名必须使用业务语义的自然语言（如"对话会话管理"、"AI模型路由"），禁止直接使用 Java 包路径或类名作为节点名
 2. 描述每个子功能做什么，以及对应哪些包/类
-3. 描述子功能之间的协作关系
+3. 必须根据代码中的真实依赖关系生成 edges（调用关系→uses/triggers, 依赖注入→depends, 数据流→sequence）。如果存在静态分析的依赖关系数据，edges 不能为空
 
 请严格按如下 JSON 格式输出，不要有任何额外文字：
 
@@ -587,7 +521,7 @@ ${skeletonText}
   "nodes": [
     {
       "id": "sub_1",
-      "name": "子功能名称",
+      "name": "子功能名称（业务语义）",
       "description": "这个子功能做什么",
       "implHint": "实现思路",
       "relatedPackages": ["com.example.xxx"]
@@ -610,12 +544,126 @@ relation 类型：triggers | depends | sequence | parallel | uses`;
  * Generate L1 sub-capability map for a specific capability node.
  * Extracts relevant classes from skeleton and asks LLM to decompose.
  */
+/**
+ * Extract relevant CodeGraph edges for a set of packages, and format as text.
+ */
+function extractRelevantEdges(codeGraph: CodeGraph, relatedPackages: string[]): { text: string; edges: CodeEdge[] } {
+  // Find all CodeGraph node IDs that belong to the relevant packages
+  const relevantNodeIds = new Set<string>();
+  for (const node of codeGraph.nodes) {
+    if (relatedPackages.some(pkg => node.fqn.startsWith(pkg) || node.fqn === pkg)) {
+      relevantNodeIds.add(node.id);
+    }
+  }
+
+  // Filter edges where both source and target are in the relevant set
+  // (or at least one is, for cross-boundary edges)
+  const relevantEdges = codeGraph.edges.filter(
+    e => relevantNodeIds.has(e.source) || relevantNodeIds.has(e.target),
+  );
+
+  // Build readable text (limit to avoid token explosion)
+  const edgeTypeLabel: Record<string, string> = {
+    extends: '继承',
+    implements: '实现',
+    calls: '调用',
+    imports: '导入',
+    injects: '注入',
+    contains: '包含',
+  };
+
+  const nodeMap = new Map(codeGraph.nodes.map(n => [n.id, n]));
+  const lines: string[] = [];
+  const maxLines = 80; // Cap to avoid exceeding context window
+
+  for (const edge of relevantEdges) {
+    if (lines.length >= maxLines) break;
+    // Skip 'contains' edges (package→class) as they're less useful for relationship inference
+    if (edge.type === 'contains') continue;
+    const src = nodeMap.get(edge.source);
+    const tgt = nodeMap.get(edge.target);
+    if (src && tgt) {
+      lines.push(`${src.fqn} --[${edgeTypeLabel[edge.type] || edge.type}]--> ${tgt.fqn}`);
+    }
+  }
+
+  return { text: lines.join('\n'), edges: relevantEdges };
+}
+
+/**
+ * Infer capability edges from CodeGraph edges in fallback mode.
+ * Maps class-level edges to package-level node relationships.
+ */
+function inferEdgesFromCodeGraph(
+  codeGraph: CodeGraph,
+  nodes: Array<{ id: string; relatedPackages: string[] }>,
+): CapabilityMap['edges'] {
+  const edges: CapabilityMap['edges'] = [];
+  const edgeSet = new Set<string>(); // dedup
+
+  const nodeMap = new Map(codeGraph.nodes.map(n => [n.id, n]));
+
+  // Build a lookup: package prefix → capability node id
+  const pkgToNodeId = new Map<string, string>();
+  for (const node of nodes) {
+    for (const pkg of node.relatedPackages) {
+      pkgToNodeId.set(pkg, node.id);
+    }
+  }
+
+  // Helper to find which capability node a FQN belongs to
+  function findOwnerNode(fqn: string): string | null {
+    for (const [pkg, nodeId] of pkgToNodeId.entries()) {
+      if (fqn.startsWith(pkg)) return nodeId;
+    }
+    return null;
+  }
+
+  const edgeTypeToRelation: Record<string, string> = {
+    calls: 'uses',
+    injects: 'depends',
+    imports: 'depends',
+    extends: 'depends',
+    implements: 'depends',
+  };
+
+  for (const codeEdge of codeGraph.edges) {
+    if (codeEdge.type === 'contains') continue;
+    const src = nodeMap.get(codeEdge.source);
+    const tgt = nodeMap.get(codeEdge.target);
+    if (!src || !tgt) continue;
+
+    const srcNodeId = findOwnerNode(src.fqn);
+    const tgtNodeId = findOwnerNode(tgt.fqn);
+
+    if (srcNodeId && tgtNodeId && srcNodeId !== tgtNodeId) {
+      const key = `${srcNodeId}->${tgtNodeId}`;
+      if (!edgeSet.has(key)) {
+        edgeSet.add(key);
+        edges.push({
+          source: srcNodeId,
+          target: tgtNodeId,
+          relation: (edgeTypeToRelation[codeEdge.type] || 'uses') as CapabilityMap['edges'][0]['relation'],
+          label: codeEdge.type === 'calls' ? '方法调用'
+            : codeEdge.type === 'injects' ? '依赖注入'
+            : codeEdge.type === 'imports' ? '引用'
+            : codeEdge.type === 'extends' ? '继承'
+            : codeEdge.type === 'implements' ? '接口实现'
+            : '关联',
+        });
+      }
+    }
+  }
+
+  return edges;
+}
+
 export async function generateSubCapabilityMap(
   parentCapability: { name: string; description: string; implHint: string; relatedPackages: string[] },
   skeleton: ProjectSkeleton,
+  codeGraph?: CodeGraph | null,
 ): Promise<CapabilityMap> {
-  const config = loadConfig();
-  const client = createClient(config);
+  const config = loadLLMConfig();
 
   console.log(chalk.cyan(`\n🔍 正在用 LLM 生成 L1 子层: "${parentCapability.name}"...`));
 
@@ -645,60 +693,102 @@ export async function generateSubCapabilityMap(
   const skeletonText = skeletonToText(subSkeleton);
   console.log(chalk.gray(`  子骨架: ${subSkeleton.totalClasses} 个类，约 ${Math.round(skeletonText.length / 4)} tokens`));
 
-  const prompt = buildDrillPrompt(parentCapability, skeletonText);
+  // Extract relevant static reference edges
+  let referenceEdgesText: string | undefined;
+  if (codeGraph && codeGraph.edges.length > 0) {
+    const { text } = extractRelevantEdges(codeGraph, parentCapability.relatedPackages);
+    if (text) {
+      referenceEdgesText = text;
+      console.log(chalk.gray(`  静态引用: ${text.split('\n').length} 条相关边`));
+    }
+  }
+
+  const prompt = buildDrillPrompt(parentCapability, skeletonText, referenceEdgesText);
 
   try {
-    const response = await client.messages.create({
-      model: config.model,
-      max_tokens: 3000,
-      messages: [{ role: 'user', content: prompt }],
-    });
+    let content: string;
 
-    const content = response.content
-      .filter((block): block is Anthropic.TextBlock => block.type === 'text')
-      .map(block => block.text)
-      .join('');
+    if (config.mode === 'openai') {
+      content = await callLLM(config, {
+        messages: [{ role: 'user', content: prompt }],
+        maxTokens: 3000,
+      });
+    } else {
+      const client = createClient(config);
+      const response = await client.messages.create({
+        model: config.model,
+        max_tokens: 3000,
+        messages: [{ role: 'user', content: prompt }],
+      });
+
+      content = response.content
+        .filter((block): block is Anthropic.TextBlock => block.type === 'text')
+        .map(block => block.text)
+        .join('');
+    }
 
     if (!content) throw new Error('LLM 返回空内容');
 
     const { data: raw } = parseCapabilityMapOutput(content);
 
+    const nodes = raw.nodes.map(n => ({
+      id: n.id,
+      name: n.name,
+      description: n.description,
+      implHint: n.implHint,
+      relatedPackages: n.relatedPackages,
+    }));
+
+    let edges = raw.edges.map(e => ({
+      source: e.source,
+      target: e.target,
+      relation: e.relation as CapabilityMap['edges'][0]['relation'],
+      label: e.label,
+    }));
+
+    // Safety net: if LLM returned no edges but we have static data, infer from CodeGraph
+    if (edges.length === 0 && codeGraph) {
+      console.log(chalk.yellow(`  ⚠️  LLM 未生成 edges，使用静态引用图推断`));
+      edges = inferEdgesFromCodeGraph(codeGraph, nodes);
+      console.log(chalk.gray(`  推断出 ${edges.length} 条边`));
+    }
+
     const subMap: CapabilityMap = {
       systemName: raw.systemName || parentCapability.name,
       systemDescription: raw.systemDescription || parentCapability.description,
-      nodes: raw.nodes.map(n => ({
-        id: n.id,
-        name: n.name,
-        description: n.description,
-        implHint: n.implHint,
-        relatedPackages: n.relatedPackages,
-      })),
-      edges: raw.edges.map(e => ({
-        source: e.source,
-        target: e.target,
-        relation: e.relation as CapabilityMap['edges'][0]['relation'],
-        label: e.label,
-      })),
+      nodes,
+      edges,
       generatedAt: new Date().toISOString(),
     };
 
-    console.log(chalk.green(`  ✓ L1 子层生成完成: ${subMap.nodes.length} 个子功能`));
+    console.log(chalk.green(`  ✓ L1 子层生成完成: ${subMap.nodes.length} 个子功能, ${subMap.edges.length} 条边`));
     return subMap;
   } catch (err) {
     console.log(chalk.yellow(`  ⚠️  L1 LLM 失败，使用包结构降级`));
     console.log(chalk.gray(`  错误: ${(err as Error).message}`));
     // Fallback: 用 relatedPackages 生成简单子图
+    const fallbackNodes = relevantPackages.map((pkg, i) => ({
+      id: `sub_${i + 1}`,
+      name: pkg.name.split('.').slice(-2).join('.'),
+      description: `包 ${pkg.name} 的功能实现（${pkg.classes.length} 个类）`,
+      implHint: `包含 ${pkg.classes.map(c => c.name).slice(0, 5).join(', ')}${pkg.classes.length > 5 ? ' 等' : ''}`,
+      relatedPackages: [pkg.name],
+    }));
+
+    // Infer edges from CodeGraph even in fallback mode
+    const fallbackEdges = codeGraph
+      ? inferEdgesFromCodeGraph(codeGraph, fallbackNodes)
+      : [];
+
+    if (fallbackEdges.length > 0) {
+      console.log(chalk.gray(`  降级模式推断出 ${fallbackEdges.length} 条边`));
+    }
+
     return {
       systemName: parentCapability.name,
       systemDescription: parentCapability.description,
-      nodes: relevantPackages.map((pkg, i) => ({
-        id: `sub_${i + 1}`,
-        name: pkg.name.split('.').slice(-2).join('.'),
-        description: `包 ${pkg.name} 的功能实现（${pkg.classes.length} 个类）`,
-        implHint: `包含 ${pkg.classes.map(c => c.name).slice(0, 5).join(', ')}${pkg.classes.length > 5 ? ' 等' : ''}`,
-        relatedPackages: [pkg.name],
-      })),
-      edges: [],
+      nodes: fallbackNodes,
+      edges: fallbackEdges,
       generatedAt: new Date().toISOString(),
     };
   }

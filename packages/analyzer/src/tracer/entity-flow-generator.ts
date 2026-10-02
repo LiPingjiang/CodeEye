@@ -1,87 +1,12 @@
 import Anthropic from '@anthropic-ai/sdk';
-import http from 'node:http';
-import https from 'node:https';
 import chalk from 'chalk';
 import type { EntityHit, EntityFlowGraph, EntityFlowNode, EntityFlowEdge } from './entity-tracer.js';
 import type { CapabilityMap } from '../types.js';
 import { parseEntityFlowOutput } from '../llm/output-resilience.js';
+import { loadLLMConfig, callLLM, rawFetchForSDK } from '../llm/llm-client.js';
+import type { LLMConfig } from '../llm/llm-client.js';
 
-// ─── LLM 配置（复用 capability-generator 的相同方式） ───────────────────────
-
-interface LLMConfig {
-  baseURL: string;
-  apiKey: string;
-  model: string;
-}
-
-function loadConfig(): LLMConfig {
-  return {
-    baseURL: process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com',
-    apiKey: process.env.ANTHROPIC_API_KEY || '',
-    model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5',
-  };
-}
-
-// ─── rawFetch（和 capability-generator 一致）─────────────────────────────────
-
-interface FetchLikeResponse {
-  ok: boolean;
-  status: number;
-  url: string;
-  headers: {
-    entries(): IterableIterator<[string, string]>;
-    get(name: string): string | null;
-  };
-  text(): Promise<string>;
-  json(): Promise<unknown>;
-  body: null;
-}
-
-function rawFetch(url: string, init: { method?: string; headers?: Record<string, string>; body?: string }): Promise<FetchLikeResponse> {
-  return new Promise((resolve, reject) => {
-    const parsed = new URL(url);
-    const transport = parsed.protocol === 'https:' ? https : http;
-
-    const req = transport.request(parsed, {
-      method: init.method || 'POST',
-      headers: {
-        ...init.headers,
-        'Accept-Encoding': 'identity',
-      },
-    }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (chunk: Buffer) => chunks.push(chunk));
-      res.on('end', () => {
-        const bodyText = Buffer.concat(chunks).toString('utf-8');
-        const statusCode = res.statusCode!;
-
-        const rawHeaders = res.headers;
-        const headerMap = new Map<string, string>();
-        for (const [key, val] of Object.entries(rawHeaders)) {
-          if (val) headerMap.set(key.toLowerCase(), Array.isArray(val) ? val.join(', ') : val);
-        }
-
-        resolve({
-          ok: statusCode >= 200 && statusCode < 300,
-          status: statusCode,
-          url,
-          headers: {
-            entries: () => headerMap.entries(),
-            get: (name: string) => headerMap.get(name.toLowerCase()) ?? null,
-          },
-          text: async () => bodyText,
-          json: async () => JSON.parse(bodyText),
-          body: null,
-        });
-      });
-      res.on('error', reject);
-    });
-
-    req.on('error', reject);
-    if (init.body) req.write(init.body);
-    req.end();
-  });
-}
+// ─── Anthropic 客户端（仅 mode=anthropic 时使用）─────────────────────────────
 
 function createClient(config: LLMConfig): Anthropic {
   return new Anthropic({
@@ -97,7 +22,7 @@ function createClient(config: LLMConfig): Anthropic {
           headers = { ...init.headers };
         }
       }
-      return rawFetch(String(url), {
+      return rawFetchForSDK(String(url), {
         method: init?.method,
         headers,
         body: init?.body,
@@ -195,8 +120,7 @@ export async function generateEntityFlow(
   hits: EntityHit[],
   capabilityMap?: CapabilityMap,
 ): Promise<EntityFlowGraph> {
-  const config = loadConfig();
-  const client = createClient(config);
+  const config = loadLLMConfig();
 
   console.log(chalk.cyan(`\n🔀 用 LLM 分析 "${entityName}" 的流向...`));
   console.log(chalk.gray(`  ${hits.length} 个命中点 → 分析流动路径`));
@@ -212,16 +136,25 @@ export async function generateEntityFlow(
   const prompt = buildEntityFlowPrompt(entityName, hits, capabilityMap);
 
   try {
-    const response = await client.messages.create({
-      model: config.model,
-      max_tokens: 4096,
-      messages: [{ role: 'user', content: prompt }],
-    });
+    let content: string;
 
-    const content = response.content
-      .filter((block): block is Anthropic.TextBlock => block.type === 'text')
-      .map(block => block.text)
-      .join('');
+    if (config.mode === 'openai') {
+      content = await callLLM(config, {
+        messages: [{ role: 'user', content: prompt }],
+      });
+    } else {
+      const client = createClient(config);
+      const response = await client.messages.create({
+        model: config.model,
+        max_tokens: 4096,
+        messages: [{ role: 'user', content: prompt }],
+      });
+
+      content = response.content
+        .filter((block): block is Anthropic.TextBlock => block.type === 'text')
+        .map(block => block.text)
+        .join('');
+    }
 
     if (!content) throw new Error('LLM 返回空内容');
 

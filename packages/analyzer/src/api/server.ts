@@ -17,11 +17,13 @@ import { FileWatcher } from '../watcher/file-watcher.js';
 import type { BatchChangeEvent } from '../watcher/file-watcher.js';
 import type { CapabilityMap, ProjectSkeleton, CodeGraph } from '../types.js';
 import type { EntityFlowGraph } from '../tracer/entity-tracer.js';
+import { loadLLMConfig, callLLM } from '../llm/llm-client.js';
 
 config();
 
-// ─── 文件缓存工具 ──────────────────────────────────────────────────────────────
-const CACHE_DIR = resolve(import.meta.dirname || '.', '../../.cache');
+// ─── 文件缓存工具（持久化到用户目录，重启不丢失）──────────────────────────────
+import { homedir } from 'node:os';
+const CACHE_DIR = resolve(homedir(), '.codeeye', 'cache');
 
 function ensureCacheDir() {
   if (!existsSync(CACHE_DIR)) mkdirSync(CACHE_DIR, { recursive: true });
@@ -63,9 +65,49 @@ function clearCache(key?: string): number {
     if (existsSync(file)) { unlinkSync(file); return 1; }
     return 0;
   }
-  const files = readdirSync(CACHE_DIR).filter(f => f.endsWith('.json'));
+  const files = readdirSync(CACHE_DIR).filter(f => f.endsWith('.json') && f !== '_projects.json');
   for (const f of files) unlinkSync(join(CACHE_DIR, f));
   return files.length;
+}
+
+// ─── 项目历史记录（持久化在 ~/.codeeye/cache/_projects.json）─────────────────
+
+interface ProjectRecord {
+  path: string;
+  name: string;
+  lastAnalyzed: string;
+  cacheKey: string;
+}
+
+function getProjectsFile(): string {
+  ensureCacheDir();
+  return join(CACHE_DIR, '_projects.json');
+}
+
+function loadProjectHistory(): ProjectRecord[] {
+  const file = getProjectsFile();
+  if (!existsSync(file)) return [];
+  try {
+    return JSON.parse(readFileSync(file, 'utf-8')) as ProjectRecord[];
+  } catch { return []; }
+}
+
+function saveProjectHistory(records: ProjectRecord[]): void {
+  writeFileSync(getProjectsFile(), JSON.stringify(records, null, 2), 'utf-8');
+}
+
+function recordProject(projectPath: string, ck: string): void {
+  const records = loadProjectHistory();
+  const name = projectPath.split('/').filter(Boolean).pop() || projectPath;
+  const existing = records.findIndex(r => r.path === projectPath);
+  const entry: ProjectRecord = { path: projectPath, name, lastAnalyzed: new Date().toISOString(), cacheKey: ck };
+  if (existing >= 0) {
+    records[existing] = entry;
+  } else {
+    records.unshift(entry);
+  }
+  // 保留最近 20 个
+  saveProjectHistory(records.slice(0, 20));
 }
 
 const app = Fastify({ logger: false });
@@ -132,6 +174,11 @@ app.post<{ Body: { projectPath: string; force?: boolean } }>('/api/analyze', asy
 
     // 将社区信息映射到能力节点（基于 relatedPackages 交集）
     const capabilityCommunities = mapCommunitiesToCapabilities(capabilityMap, communities);
+
+    // 记录项目到历史
+    const projectCacheKey = cacheKey(['project', resolved]);
+    recordProject(resolved, projectCacheKey);
+    setCache(projectCacheKey, capabilityMap);
 
     // 启动 File Watcher（如果未运行或监控路径变化）
     await startFileWatcher(resolved);
@@ -201,6 +248,7 @@ app.post<{ Body: { capabilityId: string; force?: boolean } }>('/api/capability-d
     const subMap = await generateSubCapabilityMap(
       { name: node.name, description: node.description, implHint: node.implHint, relatedPackages: node.relatedPackages },
       cachedSkeleton,
+      cachedCodeGraph,
     );
     setCache(ck, subMap);
     return { subCapabilityMap: subMap };
@@ -487,6 +535,357 @@ app.delete<{ Querystring: { key?: string } }>('/api/cache', async (req) => {
   const deleted = clearCache(key);
   return { deleted, key: key || '(all)' };
 });
+
+// ─── 项目历史 API ─────────────────────────────────────────────────────────────
+
+app.get('/api/projects', async () => {
+  const projects = loadProjectHistory();
+  return { projects };
+});
+
+app.delete<{ Querystring: { path?: string } }>('/api/projects', async (req) => {
+  const { path: targetPath } = req.query;
+  if (targetPath) {
+    const records = loadProjectHistory().filter(r => r.path !== targetPath);
+    saveProjectHistory(records);
+    return { deleted: 1 };
+  }
+  saveProjectHistory([]);
+  return { deleted: 'all' };
+});
+
+// ─── Enhanced Cache Info & Invalidation ───────────────────────────────────────
+
+interface CacheEntryMeta {
+  key: string;
+  file: string;
+  size: number;
+  mtime: string;
+  projectPath?: string;
+  capabilityId?: string;
+  entityName?: string;
+  type: 'capability-map' | 'entity-flow' | 'drill' | 'unknown';
+}
+
+/**
+ * Inspect a cache entry's JSON to determine what project/module it belongs to.
+ */
+function inspectCacheEntry(key: string): CacheEntryMeta {
+  const file = join(CACHE_DIR, `${key}.json`);
+  const stat = statSync(file);
+  const base: CacheEntryMeta = {
+    key,
+    file: `${key}.json`,
+    size: stat.size,
+    mtime: stat.mtime.toISOString(),
+    type: 'unknown',
+  };
+
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf-8'));
+    if (raw.systemName && raw.nodes && raw.edges) {
+      base.type = raw.systemDescription ? 'capability-map' : 'drill';
+      base.projectPath = lastProjectPath || undefined;
+      if (base.type === 'drill') {
+        base.capabilityId = raw.systemName;
+      }
+    } else if (raw.entityName && raw.totalHits !== undefined) {
+      base.type = 'entity-flow';
+      base.entityName = raw.entityName;
+      base.projectPath = lastProjectPath || undefined;
+    }
+  } catch { /* ignore parse errors */ }
+
+  return base;
+}
+
+// Cache info endpoint — returns metadata about each cache entry
+app.get('/api/cache/info', async () => {
+  ensureCacheDir();
+  const files = readdirSync(CACHE_DIR).filter(f => f.endsWith('.json'));
+  const entries: CacheEntryMeta[] = files.map(f => inspectCacheEntry(f.replace('.json', '')));
+  return {
+    cacheDir: CACHE_DIR,
+    count: entries.length,
+    entries,
+    currentProject: lastProjectPath || null,
+  };
+});
+
+// Cache invalidation endpoint — invalidate by project path or capability/entity ID
+app.post<{ Body: { projectPath?: string; capabilityId?: string; entityName?: string } }>(
+  '/api/cache/invalidate',
+  async (req, reply) => {
+    const { projectPath, capabilityId, entityName } = req.body || {};
+    if (!projectPath && !capabilityId && !entityName) {
+      return reply.status(400).send({ error: 'At least one of projectPath, capabilityId, or entityName is required' });
+    }
+
+    ensureCacheDir();
+    const files = readdirSync(CACHE_DIR).filter(f => f.endsWith('.json'));
+    let invalidated = 0;
+
+    for (const f of files) {
+      const key = f.replace('.json', '');
+      const meta = inspectCacheEntry(key);
+      let shouldInvalidate = false;
+
+      if (projectPath && meta.projectPath === resolve(projectPath)) {
+        shouldInvalidate = true;
+      }
+      if (capabilityId && meta.capabilityId === capabilityId) {
+        shouldInvalidate = true;
+      }
+      if (entityName && meta.entityName === entityName) {
+        shouldInvalidate = true;
+      }
+
+      if (shouldInvalidate) {
+        unlinkSync(join(CACHE_DIR, f));
+        invalidated++;
+      }
+    }
+
+    // Also clear in-memory caches if project path matches
+    if (projectPath && resolve(projectPath) === lastProjectPath) {
+      cachedCapabilityMap = null;
+      cachedSkeleton = null;
+      cachedCodeGraph = null;
+      cachedCommunities = null;
+    }
+
+    return { invalidated, filters: { projectPath, capabilityId, entityName } };
+  },
+);
+
+// ─── Chat / Conversation API ──────────────────────────────────────────────────
+
+interface ChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+interface ChatContext {
+  type: 'capability-map' | 'entity-flow';
+  capabilityMap?: CapabilityMap;
+  entityFlow?: EntityFlowGraph;
+  selectedNodeId?: string;
+  pageSummary?: string;
+  projectPath?: string;
+  breadcrumbDepth?: number;
+}
+
+interface ChatRequest {
+  message: string;
+  context: ChatContext;
+  history?: ChatMessage[];
+}
+
+interface ChatUpdate {
+  type: 'update-capability-map' | 'update-entity-flow';
+  data: unknown;
+}
+
+interface ChatResponse {
+  reply: string;
+  updates?: ChatUpdate;
+}
+
+function buildChatSystemPrompt(context: ChatContext): string {
+  const contextData = context.type === 'capability-map'
+    ? JSON.stringify(context.capabilityMap, null, 2)
+    : JSON.stringify(context.entityFlow, null, 2);
+
+  const selectedInfo = context.selectedNodeId
+    ? `\n\n当前用户选中的节点 ID 为: "${context.selectedNodeId}"`
+    : '';
+
+  // 页面上下文摘要（如果前端传了）
+  const pageSummaryBlock = context.pageSummary
+    ? `\n\n=== 当前页面状态 ===\n${context.pageSummary}\n=== 页面状态结束 ===`
+    : '';
+
+  return `你是 CodeEye，一个智能代码架构助手。你能感知用户当前打开的页面状态，能回答架构问题，也能发出指令控制前端 UI。
+${pageSummaryBlock}
+
+当前分析类型: ${context.type === 'capability-map' ? '功能地图（Capability Map）' : '实体流向图（Entity Flow Graph）'}
+${selectedInfo}
+
+当前分析数据:
+\`\`\`json
+${contextData}
+\`\`\`
+
+## 你的职责
+
+1. 回答用户关于代码架构、功能划分、实体流向的问题
+2. 解释分析结果中各个节点和边的含义
+3. 主动利用页面状态上下文来给出更精准的回答
+4. 当用户要求你操控页面（切换视图、选中节点、钻取、重新生成等），你应在回复中附上指令块
+
+## 指令系统
+
+当你需要控制前端 UI 时，在回复末尾附上一个或多个指令块，格式为：
+
+\`\`\`json:command
+{ "type": "<command-type>", ...params }
+\`\`\`
+
+可用指令类型：
+- \`switch-view\`: 切换视图。参数: { "viewMode": "capability-map" | "entity-trace" }
+- \`select-node\`: 选中某个节点。参数: { "nodeId": "<id>" }
+- \`deselect\`: 取消选中。无参数。
+- \`drill-down\`: 钻入某个节点查看下一层。参数: { "nodeId": "<id>" }
+- \`navigate-breadcrumb\`: 面包屑跳转。参数: { "index": <number> }（0 = 顶层）
+- \`regenerate\`: 重新生成当前层的分析（使用缓存）。无额外参数。
+- \`regenerate-force\`: 强制重新分析整个项目（跳过缓存）。无额外参数。
+- \`trace-entity\`: 追踪某实体的流向。参数: { "entity": "<名称>", "keywords": ["..."] }
+- \`apply-map-update\`: 直接用新的地图数据替换当前视图。参数: { "data": <CapabilityMap> }
+
+指令使用规则：
+- 每个 \`\`\`json:command 块只包含一条指令
+- 可以在一条回复中发出多条指令（多个 command 块）
+- 先用自然语言解释你要做什么，再附上指令块
+- 只有用户明确要求操作时才发指令，纯问答不需要
+
+## 数据修改（旧模式，仍支持）
+
+如果用户要求修正/修改分析结果（如重命名节点、合并能力、修改关系），在回复末尾附上：
+
+\`\`\`json:updates
+{
+  "type": "${context.type === 'capability-map' ? 'update-capability-map' : 'update-entity-flow'}",
+  "data": { ... 完整的修改后数据 ... }
+}
+\`\`\`
+
+修改规则：
+- 对于 capability-map: data 字段应包含完整的 CapabilityMap（systemName, systemDescription, nodes, edges, generatedAt）
+- 对于 entity-flow: data 字段应包含完整的 EntityFlowGraph（entityName, totalHits, nodes, edges, hitsByCapability, nodeHitsMap, summary）
+- updates 中的 data 必须是完整数据（不是增量 patch），方便直接替换
+
+如果用户只是提问，正常回答即可，不需要返回 updates 块或 command 块。`;
+}
+
+function parseChatResponse(rawText: string): ChatResponse {
+  // Try to extract a ```json:updates block from the response
+  const updatesRegex = /```json:updates\s*\n([\s\S]*?)\n```/;
+  const match = rawText.match(updatesRegex);
+
+  let reply = rawText;
+  let updates: ChatUpdate | undefined;
+
+  if (match) {
+    // Remove the updates block from the reply text
+    reply = rawText.replace(updatesRegex, '').trim();
+    try {
+      updates = JSON.parse(match[1]) as ChatUpdate;
+    } catch {
+      // If JSON parsing fails, just return the full text without updates
+    }
+  }
+
+  return { reply, updates };
+}
+
+app.post<{ Body: ChatRequest }>('/api/chat', async (req, reply) => {
+  const { message, context, history } = req.body;
+  if (!message) return reply.status(400).send({ error: 'message is required' });
+  if (!context || !context.type) return reply.status(400).send({ error: 'context with type is required' });
+
+  // Load LLM config (shared module)
+  const llmConfig = loadLLMConfig();
+  if (!llmConfig.apiKey) {
+    return reply.status(500).send({ error: 'LLM_API_KEY / ANTHROPIC_API_KEY not configured' });
+  }
+
+  const systemPrompt = buildChatSystemPrompt(context);
+
+  // Build messages array
+  const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  if (history) {
+    for (const h of history) {
+      messages.push({ role: h.role, content: h.content });
+    }
+  }
+  messages.push({ role: 'user', content: message });
+
+  try {
+    const responseText = await callLLM(llmConfig, {
+      system: systemPrompt,
+      messages: messages.map(m => ({ ...m, role: m.role as 'user' | 'assistant' | 'system' })),
+    });
+    const parsed = parseChatResponse(responseText);
+
+    // If there are updates, persist to cache
+    if (parsed.updates) {
+      const updateCacheKey = context.type === 'capability-map'
+        ? cacheKey(['chat-update', 'capability-map', lastProjectPath || 'unknown'])
+        : cacheKey(['chat-update', 'entity-flow', lastProjectPath || 'unknown', context.entityFlow?.entityName || '']);
+      setCache(updateCacheKey, parsed.updates.data);
+      console.log(`  ✓ Chat update cached [${updateCacheKey.slice(0, 8)}]`);
+
+      // Also update in-memory caches
+      if (parsed.updates.type === 'update-capability-map' && parsed.updates.data) {
+        cachedCapabilityMap = parsed.updates.data as CapabilityMap;
+      }
+    }
+
+    return parsed;
+  } catch (err) {
+    return reply.status(500).send({ error: `Chat LLM error: ${(err as Error).message}` });
+  }
+});
+
+// ─── Apply Corrections API ────────────────────────────────────────────────────
+
+interface ApplyCorrectionRequest {
+  type: 'capability-map' | 'entity-flow';
+  patch: unknown;
+  cacheKey?: string;
+}
+
+app.post<{ Body: ApplyCorrectionRequest }>('/api/apply-correction', async (req, reply) => {
+  const { type, patch, cacheKey: userCacheKey } = req.body;
+  if (!type) return reply.status(400).send({ error: 'type is required' });
+  if (!patch) return reply.status(400).send({ error: 'patch is required' });
+
+  try {
+    if (type === 'capability-map') {
+      const corrected = patch as CapabilityMap;
+      // Validate basic structure
+      if (!corrected.nodes || !corrected.edges) {
+        return reply.status(400).send({ error: 'Invalid capability-map patch: missing nodes or edges' });
+      }
+      // Update in-memory cache
+      cachedCapabilityMap = corrected;
+      // Persist to file cache
+      const ck = userCacheKey || cacheKey(['corrected', 'capability-map', lastProjectPath || 'unknown']);
+      setCache(ck, corrected);
+      console.log(`  ✓ Capability map correction applied and cached [${ck.slice(0, 8)}]`);
+      return { type, data: corrected, cacheKey: ck };
+    }
+
+    if (type === 'entity-flow') {
+      const corrected = patch as EntityFlowGraph;
+      // Validate basic structure
+      if (!corrected.entityName || !corrected.nodes) {
+        return reply.status(400).send({ error: 'Invalid entity-flow patch: missing entityName or nodes' });
+      }
+      // Persist to file cache
+      const ck = userCacheKey || cacheKey(['corrected', 'entity-flow', corrected.entityName, lastProjectPath || 'unknown']);
+      setCache(ck, corrected);
+      console.log(`  ✓ Entity flow correction applied and cached [${ck.slice(0, 8)}]`);
+      return { type, data: corrected, cacheKey: ck };
+    }
+
+    return reply.status(400).send({ error: `Unknown type: ${type}` });
+  } catch (err) {
+    return reply.status(500).send({ error: `Apply correction failed: ${(err as Error).message}` });
+  }
+});
+
+// ─── Chat LLM 已迁移至 ../llm/llm-client.ts ────────────────────────────────
 
 // ─── File Watcher 路由 ────────────────────────────────────────────────────────
 
@@ -790,6 +1189,10 @@ try {
   console.log(`   POST /api/diff-impact/quick { "filePaths": [...] }  (快速摘要)`);
   console.log(`   POST /api/entity-trace   { "entity": "ssoid", "keywords": ["cookie"] }`);
   console.log(`   POST /api/entity-search  { "entity": "ssoid" }  (快速模式，无LLM)`);
+  console.log(`   GET  /api/cache/info      (缓存元数据)`);
+  console.log(`   POST /api/cache/invalidate { "projectPath": "..." }  (按条件清缓存)`);
+  console.log(`   POST /api/chat           { "message": "...", "context": {...} }  (对话)`);
+  console.log(`   POST /api/apply-correction { "type": "...", "patch": {...} }  (应用修正)`);
   console.log(`   GET  /api/watcher/status  (文件监控状态)`);
   console.log(`   POST /api/watcher/start   (启动文件监控)`);
   console.log(`   POST /api/watcher/stop    (停止文件监控)`);

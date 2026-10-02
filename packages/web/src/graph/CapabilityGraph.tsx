@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { Graph } from '@antv/g6';
 import type { IElementEvent } from '@antv/g6';
-import type { CapabilityMap, CapabilityNode, CapabilityCommunityMapping } from '../types.js';
+import type { CapabilityMap, CapabilityNode, CapabilityEdge, CapabilityCommunityMapping } from '../types.js';
 
 // ─── 配色方案（暗色主题）────────────────────────────────────────────────────
 const COLORS = {
@@ -133,9 +133,10 @@ interface Props {
   communities?: CapabilityCommunityMapping | null;
   onNodeClick?: (node: CapabilityNode) => void;
   onNodeDblClick?: (node: CapabilityNode) => void;
+  onEdgeClick?: (edge: CapabilityEdge, sourceNode?: CapabilityNode, targetNode?: CapabilityNode) => void;
 }
 
-export function CapabilityGraph({ capabilityMap, communities, onNodeClick, onNodeDblClick }: Props) {
+export function CapabilityGraph({ capabilityMap, communities, onNodeClick, onNodeDblClick, onEdgeClick }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const graphRef = useRef<Graph | null>(null);
 
@@ -192,6 +193,10 @@ export function CapabilityGraph({ capabilityMap, communities, onNodeClick, onNod
         state: {
           active: {
             lineWidth: 3,
+            stroke: '#60b4ff',
+            endArrow: true,
+            shadowColor: 'rgba(74, 158, 255, 0.4)',
+            shadowBlur: 8,
           },
         },
       },
@@ -224,11 +229,43 @@ export function CapabilityGraph({ capabilityMap, communities, onNodeClick, onNod
         {
           type: 'tooltip',
           getContent: (_e: Event, items: { id: string }[]) => {
-            const nodeId = items[0]?.id;
-            const node = capabilityMap.nodes.find(n => n.id === nodeId);
-            if (!node) return '';
-            // Check if it's a combo
-            const cluster = communities?.clusters.find(c => `cluster_${c.id}` === nodeId);
+            const itemId = items[0]?.id;
+            if (!itemId) return '';
+
+            // 检查是否是边（edge_开头）
+            if (itemId.startsWith('edge_')) {
+              const edgeIndex = parseInt(itemId.replace('edge_', ''), 10);
+              const edge = capabilityMap.edges[edgeIndex];
+              if (!edge) return '';
+              const sourceNode = capabilityMap.nodes.find(n => n.id === edge.source);
+              const targetNode = capabilityMap.nodes.find(n => n.id === edge.target);
+              const relationLabels: Record<string, { label: string; color: string }> = {
+                triggers: { label: '触发', color: '#4a9eff' },
+                depends: { label: '依赖', color: '#f97316' },
+                sequence: { label: '顺序', color: '#4a9eff' },
+                parallel: { label: '并行', color: '#a855f7' },
+                uses: { label: '调用', color: '#22c55e' },
+              };
+              const rel = relationLabels[edge.relation] || { label: edge.relation, color: '#8b949e' };
+              return `
+                <div style="max-width:320px;padding:12px 14px;background:#161b22;border:1px solid #30363d;border-radius:8px;color:#e6edf3;font-size:12px;line-height:1.6;box-shadow:0 8px 24px rgba(0,0,0,0.4)">
+                  <div style="font-weight:700;font-size:13px;margin-bottom:6px;display:flex;align-items:center;gap:6px">
+                    <span style="display:inline-block;width:10px;height:3px;background:${rel.color};border-radius:2px"></span>
+                    <span style="color:${rel.color}">${rel.label}</span>
+                    <span style="color:#484f58;font-weight:400">关系</span>
+                  </div>
+                  <div style="color:#e6edf3;margin-bottom:8px;font-size:13px">${edge.label}</div>
+                  <div style="display:flex;align-items:center;gap:8px;padding-top:8px;border-top:1px solid #30363d">
+                    <span style="color:#4a9eff;font-weight:500">${sourceNode?.name || edge.source}</span>
+                    <span style="color:#484f58">→</span>
+                    <span style="color:#22c55e;font-weight:500">${targetNode?.name || edge.target}</span>
+                  </div>
+                </div>
+              `;
+            }
+
+            // 检查是否是社区 combo
+            const cluster = communities?.clusters.find(c => `cluster_${c.id}` === itemId);
             if (cluster) {
               return `
                 <div style="max-width:280px;padding:10px 12px;background:#161b22;border:1px solid #30363d;border-radius:8px;color:#e6edf3;font-size:12px;line-height:1.5;box-shadow:0 8px 24px rgba(0,0,0,0.4)">
@@ -238,6 +275,10 @@ export function CapabilityGraph({ capabilityMap, communities, onNodeClick, onNod
                 </div>
               `;
             }
+
+            // 节点 tooltip
+            const node = capabilityMap.nodes.find(n => n.id === itemId);
+            if (!node) return '';
             return `
               <div style="max-width:320px;padding:12px 14px;background:#161b22;border:1px solid #30363d;border-radius:8px;color:#e6edf3;font-size:13px;line-height:1.6;box-shadow:0 8px 24px rgba(0,0,0,0.4)">
                 <div style="font-weight:700;font-size:14px;margin-bottom:6px;color:#4a9eff">${node.name}</div>
@@ -273,6 +314,56 @@ export function CapabilityGraph({ capabilityMap, communities, onNodeClick, onNod
         ?? e.target.getAttribute?.('id');
       const node = capabilityMap.nodes.find(n => n.id === nodeId);
       if (node && onNodeDblClick) onNodeDblClick(node);
+    });
+
+    // 点击边回调
+    graph.on('edge:click', (e: IElementEvent) => {
+      const edgeId = (e.target as unknown as { id?: string })?.id
+        ?? e.target.getAttribute?.('id');
+      if (!edgeId) return;
+      const edgeIndex = parseInt(edgeId.replace('edge_', ''), 10);
+      const edge = capabilityMap.edges[edgeIndex];
+      if (edge && onEdgeClick) {
+        const sourceNode = capabilityMap.nodes.find(n => n.id === edge.source);
+        const targetNode = capabilityMap.nodes.find(n => n.id === edge.target);
+        onEdgeClick(edge, sourceNode, targetNode);
+      }
+    });
+
+    // 边悬浮时高亮 + 指针变化
+    graph.on('edge:mouseenter', (e: IElementEvent) => {
+      const edgeId = (e.target as unknown as { id?: string })?.id
+        ?? e.target.getAttribute?.('id');
+      if (edgeId) {
+        graph.setElementState(edgeId, 'active');
+      }
+      if (containerRef.current) {
+        containerRef.current.style.cursor = 'pointer';
+      }
+    });
+
+    graph.on('edge:mouseleave', (e: IElementEvent) => {
+      const edgeId = (e.target as unknown as { id?: string })?.id
+        ?? e.target.getAttribute?.('id');
+      if (edgeId) {
+        graph.setElementState(edgeId, []);
+      }
+      if (containerRef.current) {
+        containerRef.current.style.cursor = 'default';
+      }
+    });
+
+    // 节点悬浮时指针变化
+    graph.on('node:mouseenter', () => {
+      if (containerRef.current) {
+        containerRef.current.style.cursor = 'pointer';
+      }
+    });
+
+    graph.on('node:mouseleave', () => {
+      if (containerRef.current) {
+        containerRef.current.style.cursor = 'default';
+      }
     });
 
     graph.render();

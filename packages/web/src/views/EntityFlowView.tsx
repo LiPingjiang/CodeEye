@@ -8,6 +8,7 @@ interface Props {
   capabilityMap: CapabilityMap | null;
   onBack: () => void;
   onNavigateToModule?: (moduleId: string) => void;
+  onFlowDataChange?: (data: FlowGraphData | null) => void;
 }
 
 type TraceStatus = 'idle' | 'searching' | 'analyzing' | 'done' | 'error';
@@ -15,7 +16,7 @@ type TraceStatus = 'idle' | 'searching' | 'analyzing' | 'done' | 'error';
 /**
  * 实体追踪视图：搜索框 + 流向图 + 命中详情
  */
-export function EntityFlowView({ projectPath, capabilityMap, onBack, onNavigateToModule }: Props) {
+export function EntityFlowView({ projectPath, capabilityMap, onBack, onNavigateToModule, onFlowDataChange }: Props) {
   const [entity, setEntity] = useState('');
   const [keywords, setKeywords] = useState('');
   const [status, setStatus] = useState<TraceStatus>('idle');
@@ -42,6 +43,7 @@ export function EntityFlowView({ projectPath, capabilityMap, onBack, onNavigateT
       setCacheKey(result._cacheKey || null);
       setIsCached(!!result._cached);
       setFlowGraph(result);
+      onFlowDataChange?.(result);
       setStatus('done');
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
